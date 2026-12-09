@@ -15,7 +15,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SymKind {
     Module,
     Action,
@@ -157,6 +157,182 @@ impl SymbolTable {
         // First declaration wins — avoids overwriting with re-declarations.
         self.entries.entry(name).or_insert(entry);
     }
+
+    /// Resolve every identifier occurrence in `identifier_spans` to its declaration identity.
+    pub fn resolve_identifier_occurrences(
+        &self,
+        text: &str,
+        identifier_spans: &[(Span, String)],
+    ) -> Vec<IdentifierOccurrence> {
+        let mut decl_map: FxHashMap<Span, (&str, &SymbolEntry)> = FxHashMap::default();
+        for (name, entry) in &self.entries {
+            let short_name = name.rsplit('.').next().unwrap_or(name.as_str());
+            decl_map.entry(entry.span).or_insert((short_name, entry));
+        }
+        for scope in &self.lexical_scopes {
+            for (name, entry) in &scope.entries {
+                decl_map.entry(entry.span).or_insert((name.as_str(), entry));
+            }
+        }
+
+        let mut occurrences = Vec::with_capacity(identifier_spans.len());
+        for (idx, (span, name)) in identifier_spans.iter().enumerate() {
+            if let Some((decl_name, entry)) = decl_map.get(span) {
+                occurrences.push(IdentifierOccurrence {
+                    span: *span,
+                    binding: BindingId {
+                        decl_span: entry.span,
+                        name: (*decl_name).to_string(),
+                        kind: entry.kind,
+                    },
+                    kind: OccurrenceKind::Declaration,
+                });
+                continue;
+            }
+
+            let is_member_access = idx > 0
+                && text.get(identifier_spans[idx - 1].0.end as usize..span.start as usize)
+                    == Some(".");
+
+            if is_member_access {
+                let (prev_span, prev_name) = &identifier_spans[idx - 1];
+                if let Some(prev_entry) = self.lookup_visible(prev_span.start, prev_name) {
+                    let owner = if matches!(prev_entry.kind, SymKind::Object | SymKind::Enum) {
+                        Some(prev_name.as_str())
+                    } else {
+                        prev_entry.ty_name.as_deref()
+                    };
+                    if let Some(owner_name) = owner {
+                        let qualified = format!("{owner_name}.{name}");
+                        if let Some(member_entry) = self.entries.get(&qualified) {
+                            occurrences.push(IdentifierOccurrence {
+                                span: *span,
+                                binding: BindingId {
+                                    decl_span: member_entry.span,
+                                    name: name.clone(),
+                                    kind: member_entry.kind,
+                                },
+                                kind: OccurrenceKind::Reference,
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if let Some(entry) = self.lookup_visible(span.start, name) {
+                occurrences.push(IdentifierOccurrence {
+                    span: *span,
+                    binding: BindingId {
+                        decl_span: entry.span,
+                        name: name.clone(),
+                        kind: entry.kind,
+                    },
+                    kind: OccurrenceKind::Reference,
+                });
+            }
+        }
+        occurrences
+    }
+
+    /// Validate that renaming `binding` to `new_name` does not collide with an existing
+    /// declaration in the same scope or capture any existing reference via shadowing.
+    pub fn validate_rename(
+        &self,
+        binding: &BindingId,
+        occurrences: &[IdentifierOccurrence],
+        new_name: &str,
+    ) -> Result<(), String> {
+        if new_name == binding.name {
+            return Ok(());
+        }
+
+        // Check same-scope collision.
+        if let Some(decl_scope) = self
+            .visible_scopes_at(binding.decl_span.start)
+            .into_iter()
+            .find(|scope| {
+                scope
+                    .entries
+                    .get(&binding.name)
+                    .map(|e| e.span == binding.decl_span)
+                    .unwrap_or(false)
+            })
+        {
+            if decl_scope.entries.contains_key(new_name) {
+                return Err(format!(
+                    "Cannot rename '{}' to '{}': name already declared in this scope",
+                    binding.name, new_name
+                ));
+            }
+        } else if matches!(
+            binding.kind,
+            SymKind::Field | SymKind::Method | SymKind::EnumVariant
+        ) {
+            // Find the owner prefix for this member.
+            if let Some((owner_key, _)) = self
+                .entries
+                .iter()
+                .find(|(_, e)| e.span == binding.decl_span)
+                && let Some((owner, _)) = owner_key.rsplit_once('.')
+            {
+                let candidate = format!("{owner}.{new_name}");
+                if self.entries.contains_key(&candidate) {
+                    return Err(format!(
+                        "Cannot rename '{}' to '{}': member '{}' already exists on '{}'",
+                        binding.name, new_name, new_name, owner
+                    ));
+                }
+            }
+        } else if self.entries.contains_key(new_name) {
+            return Err(format!(
+                "Cannot rename '{}' to '{}': name already declared in module scope",
+                binding.name, new_name
+            ));
+        }
+
+        // Check shadowing capture: if any reference to `binding` sits inside a nested scope
+        // that declares `new_name`, renaming would silently rebind that reference.
+        for occ in occurrences {
+            if occ.binding != *binding || occ.kind != OccurrenceKind::Reference {
+                continue;
+            }
+            for scope in self.visible_scopes_at(occ.span.start) {
+                if let Some(shadow) = scope.entries.get(new_name)
+                    && shadow.span.start <= occ.span.start
+                    && shadow.span != binding.decl_span
+                    && scope.span.start > binding.decl_span.start
+                {
+                    return Err(format!(
+                        "Cannot rename '{}' to '{}': would be shadowed by inner declaration",
+                        binding.name, new_name
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OccurrenceKind {
+    Declaration,
+    Reference,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BindingId {
+    pub decl_span: Span,
+    pub name: String,
+    pub kind: SymKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct IdentifierOccurrence {
+    pub span: Span,
+    pub binding: BindingId,
+    pub kind: OccurrenceKind,
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
