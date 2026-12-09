@@ -3595,6 +3595,7 @@ impl LanguageServer for FidanLsp {
     async fn references(&self, params: ReferenceParams) -> RpcResult<Option<Vec<Location>>> {
         let uri = &params.text_document_position.text_document.uri;
         let pos = &params.text_document_position.position;
+        let include_declaration = params.context.include_declaration;
 
         let doc = match self.store.get(uri) {
             Some(d) => d,
@@ -3603,24 +3604,21 @@ impl LanguageServer for FidanLsp {
         let file = SourceFile::new(FileId(0), uri.as_str(), doc.text.as_str());
         let cursor = lsp_pos_to_offset(&file, pos);
 
-        // Find the symbol name at the cursor.
-        let sym_name = match doc
-            .identifier_spans
-            .iter()
-            .find(|(s, _)| cursor >= s.start && cursor < s.end)
-        {
-            Some((_, name)) => name.clone(),
+        let (binding, occurrences) = match resolve_binding_occurrences_at(&doc, cursor) {
+            Some(found) => found,
             None => return Ok(None),
         };
 
-        // Collect every occurrence of that name across this document's identifier_spans.
-        let locs: Vec<Location> = doc
-            .identifier_spans
-            .iter()
-            .filter(|(_, n)| n == &sym_name)
-            .map(|(span, _)| Location {
+        let locs: Vec<Location> = occurrences
+            .into_iter()
+            .filter(|occ| {
+                occ.binding == binding
+                    && (include_declaration
+                        || occ.kind != crate::symbols::OccurrenceKind::Declaration)
+            })
+            .map(|occ| Location {
                 uri: uri.clone(),
-                range: convert::span_to_range(&file, *span),
+                range: convert::span_to_range(&file, occ.span),
             })
             .collect();
 
@@ -3634,6 +3632,13 @@ impl LanguageServer for FidanLsp {
         let pos = &params.text_document_position.position;
         let new_name = &params.new_name;
 
+        if !is_valid_fidan_identifier(new_name) {
+            return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
+                "'{}' is not a valid Fidan identifier",
+                new_name
+            )));
+        }
+
         let doc = match self.store.get(uri) {
             Some(d) => d,
             None => return Ok(None),
@@ -3641,21 +3646,24 @@ impl LanguageServer for FidanLsp {
         let file = SourceFile::new(FileId(0), uri.as_str(), doc.text.as_str());
         let cursor = lsp_pos_to_offset(&file, pos);
 
-        let sym_name = match doc
-            .identifier_spans
-            .iter()
-            .find(|(s, _)| cursor >= s.start && cursor < s.end)
-        {
-            Some((_, name)) => name.clone(),
+        let (binding, occurrences) = match resolve_binding_occurrences_at(&doc, cursor) {
+            Some(found) => found,
             None => return Ok(None),
         };
 
-        let edits: Vec<TextEdit> = doc
-            .identifier_spans
-            .iter()
-            .filter(|(_, n)| n == &sym_name)
-            .map(|(span, _)| TextEdit {
-                range: convert::span_to_range(&file, *span),
+        if let Err(msg) = doc
+            .symbol_table
+            .validate_rename(&binding, &occurrences, new_name)
+        {
+            return Err(tower_lsp::jsonrpc::Error::invalid_params(msg));
+        }
+
+        let mut seen_spans = std::collections::HashSet::new();
+        let edits: Vec<TextEdit> = occurrences
+            .into_iter()
+            .filter(|occ| occ.binding == binding && seen_spans.insert(occ.span))
+            .map(|occ| TextEdit {
+                range: convert::span_to_range(&file, occ.span),
                 new_text: new_name.clone(),
             })
             .collect();
@@ -4257,6 +4265,39 @@ fn build_signature_label(fn_name: &str, detail: &str) -> String {
 
 /// Convert an LSP (0-based line, UTF-16 character offset) `Position` to a
 /// byte offset in the source file.
+fn is_valid_fidan_identifier(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let file = SourceFile::new(FileId(0), "<rename>", name);
+    let interner = std::sync::Arc::new(fidan_lexer::SymbolInterner::new());
+    let (tokens, _) = fidan_lexer::Lexer::new(&file, interner).tokenize_all();
+    matches!(
+        tokens.as_slice(),
+        [tok, eof]
+            if matches!(tok.kind, fidan_lexer::TokenKind::Ident(_))
+                && tok.span.start == 0
+                && tok.span.end as usize == name.len()
+                && eof.kind == fidan_lexer::TokenKind::Eof
+    )
+}
+
+fn resolve_binding_occurrences_at(
+    doc: &crate::document::Document,
+    cursor: u32,
+) -> Option<(
+    crate::symbols::BindingId,
+    Vec<crate::symbols::IdentifierOccurrence>,
+)> {
+    let occurrences = doc
+        .symbol_table
+        .resolve_identifier_occurrences(&doc.text, &doc.identifier_spans);
+    let hit = occurrences
+        .iter()
+        .find(|occ| cursor >= occ.span.start && cursor < occ.span.end)?;
+    Some((hit.binding.clone(), occurrences))
+}
+
 fn lsp_pos_to_offset(file: &SourceFile, pos: &Position) -> u32 {
     let line = pos.line as usize;
     if line >= file.line_starts.len() {
